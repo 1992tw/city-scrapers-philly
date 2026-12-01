@@ -349,13 +349,14 @@ def test_duplicate_listings_are_deduplicated(snippet_items):
 
 
 def test_unparseable_rows(header_row, caplog):
-    """caplog captures log records, so this checks that a row with no date
-    is skipped with a warning and an unreadable time falls back to 00:00
-    with a warning, instead of crashing the run."""
+    """caplog captures log records, so this checks that rows with a missing
+    or impossible date are skipped with a warning, and a time cell that
+    isn't a time falls back to 00:00 with a warning, instead of crashing."""
     response = snippet_response(
         header_row,
         row(2001, "Committee on Rules", "", "10:00 AM", "Room 400, City Hall"),
         row(2002, "Committee on Rules", "4/2/2025", "TBA", "Room 400, City Hall"),
+        row(2003, "Committee on Rules", "4/31/2025", "10:00 AM", "Room 400"),
     )
     with caplog.at_level(logging.WARNING):
         meetings, _ = run(PhipaCityCouncilSpider(), response)
@@ -364,8 +365,21 @@ def test_unparseable_rows(header_row, caplog):
     assert meetings[0]["time_notes"] == (
         "Please check the meeting attachment for start time details."
     )
-    assert "Could not parse meeting date" in caplog.text
-    assert "Could not parse meeting time 'TBA'" in caplog.text
+    assert caplog.text.count("Skipping Legistar row without title or date") == 2
+    assert "No meeting time in 'TBA' on 4/2/2025, using 00:00" in caplog.text
+
+
+def test_cancelled_time_is_not_a_warning(header_row, caplog):
+    """A "Canceled" time cell is expected, so it doesn't log a warning."""
+    response = snippet_response(
+        header_row,
+        row(2004, "Committee on Rules", "4/3/2025", "Canceled", "Room 400"),
+    )
+    with caplog.at_level(logging.WARNING):
+        meetings, _ = run(PhipaCityCouncilSpider(), response)
+    assert meetings[0]["start"] == datetime(2025, 4, 3, 0, 0)
+    assert meetings[0]["status"] == CANCELLED
+    assert caplog.text == ""
 
 
 # Lookback and error reporting

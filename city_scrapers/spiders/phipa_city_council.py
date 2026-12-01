@@ -12,7 +12,6 @@ from city_scrapers_core.constants import (
 )
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import LegistarSpider
-from dateutil.parser import parse
 from scrapy import signals
 from twisted.python.failure import Failure
 
@@ -38,6 +37,9 @@ STATE_ZIP_RE = re.compile(r"\bPA,\s*(\d{5})\b")
 CANCEL_RE = re.compile(r"cancel|postpone", re.IGNORECASE)
 # Matches a location note about the start time ("UPDATED START TIME OF 9:00 AM").
 TIME_NOTE_RE = re.compile(r"\bstart\s+time\b", re.IGNORECASE)
+# Matches the time format legistar_start() reads ("10:00 AM"). Anything else
+# in the time cell means the meeting starts at 00:00.
+TIME_RE = re.compile(r"^\d{1,2}:\d{2} [AP]M$", re.IGNORECASE)
 # Matches the Legistar meeting ID in a MeetingDetail.aspx URL.
 LEGISTAR_ID_RE = re.compile(r"[?&]ID=(\d+)")
 
@@ -155,15 +157,27 @@ class PhipaCityCouncilSpider(LegistarSpider):
 
     def _parse_meeting(self, event):
         title = self._parse_title(event)
-        start = self._parse_start(event)
+        time_text = self._text(event.get("Meeting Time"))
+        # LegistarSpider uses the date at 00:00 when the time cell isn't a
+        # time, e.g. "Canceled". It raises on an unreadable date, so that row
+        # is skipped with a warning instead of stopping the page.
+        try:
+            start = self.legistar_start(event)
+        except ValueError:
+            start = None
         if not title or start is None:
             self.logger.warning(
                 "Skipping Legistar row without title or date: %s", event
             )
             return None
+        if not TIME_RE.match(time_text) and not CANCEL_RE.search(time_text):
+            self.logger.warning(
+                "No meeting time in %r on %s, using 00:00",
+                time_text,
+                event.get("Meeting Date"),
+            )
 
         location, notes = self._parse_location(event)
-        time_text = self._text(event.get("Meeting Time"))
         meeting = Meeting(
             title=title,
             description=self._parse_description(event, notes),
@@ -185,31 +199,10 @@ class PhipaCityCouncilSpider(LegistarSpider):
     def _parse_title(self, event):
         return self._text(event.get("Name"))
 
-    def _parse_start(self, event):
-        """Parse the date and time. Cancelled meetings show "Canceled"
-        instead of a time, so they start at 00:00 on the meeting date."""
-        date_text = self._text(event.get("Meeting Date"))
-        time_text = self._text(event.get("Meeting Time"))
-        try:
-            date = parse(date_text)
-        except (ValueError, OverflowError):
-            self.logger.warning("Could not parse meeting date %r", date_text)
-            return None
-        try:
-            return parse(time_text, default=date)
-        except (ValueError, OverflowError):
-            if not CANCEL_RE.search(time_text):
-                self.logger.warning(
-                    "Could not parse meeting time %r on %s, using 00:00",
-                    time_text,
-                    date_text,
-                )
-            return date
-
     def _parse_time_notes(self, time_text, notes, location):
         time_notes = [note for note in notes if TIME_NOTE_RE.search(note)]
         # No time listed (e.g. "Canceled"), so the start is 00:00.
-        if not time_text[:1].isdigit():
+        if not TIME_RE.match(time_text):
             time_notes.append(NO_TIME_NOTE)
         if location["name"] == "TBD":
             time_notes.append(NO_LOCATION_NOTE)
